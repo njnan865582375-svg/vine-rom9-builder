@@ -107,6 +107,32 @@ jobs:
                       print('skip missing', p)
           PY
 
+          cat > tools/partinfo.py <<'PY'
+          import struct, sys, os
+
+          def part_info(path):
+              with open(path, 'rb') as f:
+                  head = f.read(1024 * 64)
+              if head[512:520] != b'EFI PART':
+                  return 0, os.path.getsize(path), 'raw'
+              for i in range(4):
+                  e = head[1024 + i * 128: 1024 + (i + 1) * 128]
+                  if len(e) < 128:
+                      break
+                  if e[:16] == b'\x00' * 16:
+                      continue
+                  first = struct.unpack_from('<Q', e, 32)[0]
+                  last = struct.unpack_from('<Q', e, 40)[0]
+                  name = e[56:128].decode('utf-16-le', 'ignore').strip('\x00')
+                  return first * 512, (last - first + 1) * 512, name
+              return 0, os.path.getsize(path), 'unknown'
+
+          if __name__ == '__main__':
+              for p in sys.argv[1:]:
+                  off, length, name = part_info(p)
+                  print('%s %d %d %s' % (os.path.basename(p), off, length, name))
+          PY
+
           cat > tools/verify_vrom.py <<'PY'
           import json, sys, zipfile, hashlib
 
@@ -156,6 +182,17 @@ jobs:
           done
           for f in "$BDIR"/kernel*; do
             if [ -f "$f" ]; then cp "$f" work/stage/kernel; break; fi
+          done
+
+          for img in system.img vendor.img; do
+            if [ -f "work/stage/$img" ]; then
+              read -r FNAME OFF LEN PNAME < <(python3 tools/partinfo.py "work/stage/$img")
+              echo "partition $img: offset=$OFF len=$LEN name=$PNAME"
+              if [ "$OFF" -gt 0 ]; then
+                dd if="work/stage/$img" of="work/stage/$img.ext4" iflag=skip_bytes,count_bytes skip="$OFF" count="$LEN" status=none
+                mv "work/stage/$img.ext4" "work/stage/$img"
+              fi
+            fi
           done
 
           python3 tools/unsparse.py work/stage/system.img work/stage/vendor.img
