@@ -146,12 +146,16 @@ jobs:
           unzip -q -o work/base.zip -d work/base
           ls -lh work/base
 
-          cp work/base/system.img work/stage/system.img
+          IMG=$(find work/base -name system.img | head -1)
+          if [ -z "$IMG" ]; then echo "system.img not found in base zip"; exit 1; fi
+          BDIR=$(dirname "$IMG")
+          echo "base dir: $BDIR"
+          cp "$BDIR/system.img" work/stage/system.img
           for f in vendor.img ramdisk.img; do
-            [ -f "work/base/$f" ] && cp "work/base/$f" "work/stage/$f"
+            if [ -f "$BDIR/$f" ]; then cp "$BDIR/$f" "work/stage/$f"; fi
           done
-          for f in work/base/kernel*; do
-            [ -f "$f" ] && cp "$f" work/stage/kernel && break
+          for f in "$BDIR"/kernel*; do
+            if [ -f "$f" ]; then cp "$f" work/stage/kernel; break; fi
           done
 
           python3 tools/unsparse.py work/stage/system.img work/stage/vendor.img
@@ -237,7 +241,7 @@ jobs:
           if [ "$COMPRESS" = "true" ]; then FLAGS="-9"; else FLAGS="-0"; fi
           zip -q $FLAGS "$OUT" system.img
           for f in vendor.img ramdisk.img kernel; do
-            [ -f "$f" ] && zip -q $FLAGS "$OUT" "$f"
+            if [ -f "$f" ]; then zip -q $FLAGS "$OUT" "$f"; fi
           done
           zip -q "$OUT" manifest.json
           ls -lh "$OUT"
