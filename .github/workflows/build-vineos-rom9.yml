@@ -26,6 +26,10 @@ on:
         description: "true = zip -9; false = zip -0 (matches VineOS docs)"
         required: false
         default: "false"
+      bundle_zip:
+        description: "true = pack the whole .vrom into an outer .zip (download small, unzip to get full .vrom)"
+        required: false
+        default: "false"
   push:
     paths:
       - ".github/workflows/build-vineos-rom9.yml"
@@ -43,6 +47,7 @@ jobs:
       BASE_URL: ${{ inputs.base_image_url || 'https://dl.google.com/android/repository/sys-img/android/arm64-v8a-28_r02.zip' }}
       BASE_SHA1: ${{ inputs.base_image_sha1 || 'e209114dd0dfc2f4e0d328f5fd7367fec39ee1bd' }}
       COMPRESS: ${{ inputs.compress || 'false' }}
+      BUNDLE_ZIP: ${{ inputs.bundle_zip || 'false' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -289,15 +294,31 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum "$ROM_ID.vrom" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          INNER_SHA=$(cut -d' ' -f1 SHA256SUMS.txt)
           size=$(stat -c%s "$ROM_ID.vrom")
           SPLIT=false
-          if [ "$size" -gt 1500000000 ]; then
-            split -b 1400M -d "$ROM_ID.vrom" "${ROM_ID}.vrom.part."
+          if [ "${BUNDLE_ZIP:-false}" = "true" ]; then
+            echo "Creating outer archive $ROM_ID.vrom.zip ..."
+            zip -9 -q "$ROM_ID.vrom.zip" "$ROM_ID.vrom"
             rm -f "$ROM_ID.vrom"
-            SPLIT=true
+            echo "$INNER_SHA  $ROM_ID.vrom" > VROM_SHA256.txt
+            sha256sum "$ROM_ID.vrom.zip" > SHA256SUMS.txt
+            size=$(stat -c%s "$ROM_ID.vrom.zip")
+            if [ "$size" -gt 1500000000 ]; then
+              split -b 1400M -d "$ROM_ID.vrom.zip" "${ROM_ID}.vrom.zip.part."
+              rm -f "$ROM_ID.vrom.zip"
+              SPLIT=true
+            fi
+          else
+            if [ "$size" -gt 1500000000 ]; then
+              split -b 1400M -d "$ROM_ID.vrom" "${ROM_ID}.vrom.part."
+              rm -f "$ROM_ID.vrom"
+              SPLIT=true
+            fi
           fi
           echo "SPLIT=$SPLIT" >> "$GITHUB_ENV"
+          cat SHA256SUMS.txt
+          [ -f VROM_SHA256.txt ] && cat VROM_SHA256.txt
           ls -lh
           {
             echo "### VineOS .vrom build"
