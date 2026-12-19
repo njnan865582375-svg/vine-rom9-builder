@@ -1,0 +1,287 @@
+name: Build VineOS Android 9 .vrom
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_id:
+        description: "ROM id (internal manifest.json id)"
+        required: false
+        default: "vine-rom-9"
+      rom_display_name:
+        description: "ROM display name"
+        required: false
+        default: "Android 9.0 Pie (AOSP slim, arm64)"
+      base_image_url:
+        description: "Base Android 9 arm64 system image zip"
+        required: false
+        default: "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-28_r02.zip"
+      base_image_sha1:
+        required: false
+        default: "e209114dd0dfc2f4e0d328f5fd7367fec39ee1bd"
+      create_release:
+        description: "true = create a Release with the .vrom"
+        required: false
+        default: "false"
+      compress:
+        description: "true = zip -9; false = zip -0 (matches VineOS docs)"
+        required: false
+        default: "false"
+  push:
+    paths:
+      - ".github/workflows/build-vineos-rom9.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-vrom:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      ROM_ID: ${{ inputs.rom_id || 'vine-rom-9' }}
+      ROM_DISPLAY_NAME: ${{ inputs.rom_display_name || 'Android 9.0 Pie (AOSP slim, arm64)' }}
+      BASE_URL: ${{ inputs.base_image_url || 'https://dl.google.com/android/repository/sys-img/android/arm64-v8a-28_r02.zip' }}
+      BASE_SHA1: ${{ inputs.base_image_sha1 || 'e209114dd0dfc2f4e0d328f5fd7367fec39ee1bd' }}
+      COMPRESS: ${{ inputs.compress || 'false' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: false
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            e2fsprogs zip unzip curl ca-certificates python3
+          sudo apt-get install -y android-sdk-libsparse-utils || true
+
+      - name: Write helper scripts
+        run: |
+          mkdir -p tools
+          cat > tools/unsparse.py <<'PY'
+          import struct, sys, os
+
+          def is_sparse(p):
+              with open(p, 'rb') as f:
+                  return f.read(4) == b'\x3a\xff\x26\xed'
+
+          def unsparse(src, dst):
+              with open(src, 'rb') as fi, open(dst, 'wb') as fo:
+                  magic, major, minor, fh, ch, blk, tbl, tch, chk = struct.unpack('<IHHHHIIII', fi.read(28))
+                  if magic != 0xED26FF3A:
+                      raise SystemExit('not sparse: %s' % src)
+                  fi.seek(fh)
+                  for _ in range(tch):
+                      ctype, res, csz, tsz = struct.unpack('<HHII', fi.read(12))
+                      data = fi.read(tsz - 12)
+                      if ctype == 0xCAC1:
+                          fo.write(data)
+                      elif ctype == 0xCAC2:
+                          fo.write(data[:4] * (csz * blk // 4))
+                      elif ctype == 0xCAC3:
+                          fo.write(b'\x00' * (csz * blk))
+                      elif ctype == 0xCAC4:
+                          pass
+                      else:
+                          raise SystemExit('unknown chunk 0x%x' % ctype)
+
+          if __name__ == '__main__':
+              for p in sys.argv[1:]:
+                  if os.path.exists(p) and is_sparse(p):
+                      tmp = p + '.raw'
+                      unsparse(p, tmp)
+                      os.replace(tmp, p)
+                      print('unsparsed', p)
+                  elif os.path.exists(p):
+                      print('raw ext4', p)
+                  else:
+                      print('skip missing', p)
+          PY
+
+          cat > tools/verify_vrom.py <<'PY'
+          import json, sys, zipfile, hashlib
+
+          z = zipfile.ZipFile(sys.argv[1])
+          names = z.namelist()
+          print('entries:', names)
+          if 'manifest.json' not in names:
+              raise SystemExit('FAIL: manifest.json missing')
+          m = json.loads(z.read('manifest.json').decode())
+          for k in ('displayName', 'androidVersion', 'apiLevel', 'supportedAbis'):
+              if k not in m:
+                  raise SystemExit('FAIL: required key missing: %s' % k)
+          if 'system.img' not in names:
+              raise SystemExit('FAIL: system.img missing')
+          for f, want in (m.get('sha256') or {}).items():
+              h = hashlib.sha256()
+              with z.open(f) as fp:
+                  for chunk in iter(lambda: fp.read(1 << 20), b''):
+                      h.update(chunk)
+              if h.hexdigest() != want:
+                  raise SystemExit('FAIL: sha256 mismatch %s' % f)
+          print('OK: manifest + sha256 verified')
+          print(json.dumps(m, indent=2))
+          PY
+
+      - name: Download base image
+        run: |
+          mkdir -p work
+          curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o work/base.zip "$BASE_URL"
+          echo "$BASE_SHA1  work/base.zip" | sha1sum -c -
+          ls -lh work/base.zip
+
+      - name: Slim system image
+        run: |
+          set -euo pipefail
+          mkdir -p work/base work/stage work/mnt
+          unzip -q -o work/base.zip -d work/base
+          ls -lh work/base
+
+          cp work/base/system.img work/stage/system.img
+          for f in vendor.img ramdisk.img; do
+            [ -f "work/base/$f" ] && cp "work/base/$f" "work/stage/$f"
+          done
+          for f in work/base/kernel*; do
+            [ -f "$f" ] && cp "$f" work/stage/kernel && break
+          done
+
+          python3 tools/unsparse.py work/stage/system.img work/stage/vendor.img
+
+          sudo modprobe loop || true
+          sudo mount -o loop work/stage/system.img work/mnt
+
+          SYS=work/mnt
+          [ -d work/mnt/system ] && SYS=work/mnt/system
+
+          HAS32=false
+          if [ -d "$SYS/lib" ] && ls "$SYS/lib" | grep -q armeabi; then HAS32=true; fi
+          echo "$HAS32" > work/stage/.has32
+          echo "32bit libs in image: $HAS32"
+
+          for p in app/BasicDreams app/Browser2 app/Calendar app/Camera2 app/DeskClock \
+                   app/Email app/Gallery2 app/Music app/MusicFX app/PrintSpooler \
+                   app/QuickSearchBox app/Traceur app/PhotoTable app/VideoEditor; do
+            sudo rm -rf "$SYS/$p"
+          done
+          for p in priv-app/PrintSpooler priv-app/WallpaperPicker priv-app/SettingsIntelligence; do
+            sudo rm -rf "$SYS/$p"
+          done
+
+          sudo rm -rf "$SYS/tts" "$SYS/media/audio" "$SYS/media/bootanimation.zip" "$SYS/media/wallpapers"
+
+          if [ -d "$SYS/fonts" ]; then
+            for f in "$SYS"/fonts/*; do
+              b=$(basename "$f")
+              case "$b" in
+                Roboto*|NotoSansCJK*|NotoColorEmoji*|NotoSansSymbols*|DroidSans*|AndroidClock*|*.xml) ;;
+                *) sudo rm -f "$f" ;;
+              esac
+            done
+          fi
+
+          if [ -f "$SYS/build.prop" ] && ! grep -q '^ro.config.low_ram=' "$SYS/build.prop"; then
+            printf '\n# --- VineOS slim profile ---\nro.config.low_ram=true\n' | sudo tee -a "$SYS/build.prop" > /dev/null
+          fi
+
+          sudo umount work/mnt
+          sudo e2fsck -f -y work/stage/system.img > /dev/null || true
+          sudo resize2fs -M work/stage/system.img
+          ls -lh work/stage
+
+      - name: Package .vrom
+        run: |
+          set -euo pipefail
+          cd work/stage
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+          files = [f for f in ('system.img','vendor.img','ramdisk.img','kernel') if os.path.exists(f)]
+          sha = {}
+          total = 0
+          for f in files:
+              h = hashlib.sha256()
+              with open(f, 'rb') as fp:
+                  for chunk in iter(lambda: fp.read(1 << 20), b''):
+                      h.update(chunk)
+              sha[f] = h.hexdigest()
+              total += os.path.getsize(f)
+          has32 = open('.has32').read().strip() == 'true'
+          m = {
+              "id": os.environ['ROM_ID'],
+              "displayName": os.environ['ROM_DISPLAY_NAME'],
+              "androidVersion": "9.0",
+              "apiLevel": 28,
+              "description": "Slim AOSP 9.0 (API 28) arm64 system image, repacked for VineOS",
+              "sha256": sha,
+              "sizeBytes": total,
+              "supportedAbis": ["arm64-v8a"],
+              "has32BitSupport": has32,
+              "releaseDate": datetime.date.today().isoformat(),
+              "vineosMinVersion": "0.1.0",
+          }
+          json.dump(m, open('manifest.json', 'w'), indent=2)
+          print(json.dumps(m, indent=2))
+          PY
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          OUT="$GITHUB_WORKSPACE/dist/$ROM_ID.vrom"
+          rm -f "$OUT"
+          if [ "$COMPRESS" = "true" ]; then FLAGS="-9"; else FLAGS="-0"; fi
+          zip -q $FLAGS "$OUT" system.img
+          for f in vendor.img ramdisk.img kernel; do
+            [ -f "$f" ] && zip -q $FLAGS "$OUT" "$f"
+          done
+          zip -q "$OUT" manifest.json
+          ls -lh "$OUT"
+          python3 "$GITHUB_WORKSPACE/tools/verify_vrom.py" "$OUT"
+
+      - name: Checksums and split if huge
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum "$ROM_ID.vrom" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          size=$(stat -c%s "$ROM_ID.vrom")
+          SPLIT=false
+          if [ "$size" -gt 1500000000 ]; then
+            split -b 1400M -d "$ROM_ID.vrom" "${ROM_ID}.vrom.part."
+            rm -f "$ROM_ID.vrom"
+            SPLIT=true
+          fi
+          echo "SPLIT=$SPLIT" >> "$GITHUB_ENV"
+          ls -lh
+          {
+            echo "### VineOS .vrom build"
+            echo ""
+            echo "- ROM_ID: $ROM_ID"
+            echo "- size: $size bytes"
+            echo "- split: $SPLIT"
+            echo ""
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ROM_ID }}
+          path: dist/*
+          compression-level: 0
+
+      - name: Create Release
+        if: inputs.create_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.ROM_ID }}-${{ github.run_number }}
+          name: ${{ env.ROM_ID }} (build ${{ github.run_number }})
+          generate_release_notes: false
+          files: dist/*
